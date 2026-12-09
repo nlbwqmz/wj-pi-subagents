@@ -46,7 +46,6 @@ function makeAuthority(excludeTools?: readonly string[]): RootTreeAuthority {
       maxDepth: 3,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 10_000,
     },
     idFactory: () => AGENT_ID,
     initialActor: {

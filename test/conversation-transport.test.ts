@@ -218,7 +218,6 @@ test("消息交给 Pi 裁决，压缩期间中断由原生状态观察拒绝", a
       maxDepth: 2,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 1_000,
     },
     idFactory: () => CHILD_ID,
   });
@@ -541,7 +540,6 @@ test("Pi threshold 压缩续跑时不把后继 agent_start 前的间隙结算为
       maxDepth: 2,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 1_000,
     },
     idFactory: () => CHILD_ID,
   });
@@ -595,7 +593,6 @@ test("手动压缩在 settled 探针前开始仍能结算 idle", async () => {
       maxDepth: 2,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 1_000,
     },
     idFactory: () => CHILD_ID,
   });
@@ -659,7 +656,6 @@ test("监督通道 agent_settled 缺省 aborted 时清除既有中断事实", as
       maxDepth: 2,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 1_000,
     },
     idFactory: () => CHILD_ID,
   });
@@ -739,7 +735,6 @@ test("监督通道路径 agent_start 清除上一轮 settle 的中断事实", as
       maxDepth: 2,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 1_000,
     },
     idFactory: () => CHILD_ID,
   });

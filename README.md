@@ -333,7 +333,8 @@ An authorized project configuration takes precedence over user configuration. Wh
   "maxDepth": 2,
   "maxChildrenPerAgent": 4,
   "maxAgentsPerTree": 16,
-  "waitTimeoutMs": 60000
+  "waitTimeoutMinMs": 10000,
+  "waitTimeoutMaxMs": 600000
 }
 ```
 
@@ -342,9 +343,12 @@ An authorized project configuration takes precedence over user configuration. Wh
 | `maxDepth` | `2` | `1..8` | Maximum subagent depth; the root session is level 0 |
 | `maxChildrenPerAgent` | `4` | `1..16` | Direct children each agent may keep |
 | `maxAgentsPerTree` | `16` | `1..64` | Non-terminated subagents in the whole tree |
-| `waitTimeoutMs` | `60000` | `10000..600000` | Default wait time in milliseconds |
+| `waitTimeoutMinMs` | `10000` | `10000..1800000` | Minimum accepted `timeout_ms` for `wait_agent` |
+| `waitTimeoutMaxMs` | `600000` | `10000..1800000` | Maximum accepted `timeout_ms` for `wait_agent` |
 
 Runtime configuration is read when the root session starts. After changing it, exit and restart Pi; `/reload` does not re-read these settings.
+
+When `timeout_ms` is omitted, the wait defaults to `ceil((waitTimeoutMinMs + waitTimeoutMaxMs) / 2)` milliseconds — `305000` with the defaults above, up from `60000` before these fields were introduced. Setting both fields to the same value fixes the wait time. `waitTimeoutMinMs` must not exceed `waitTimeoutMaxMs`; if a project or user configuration conflicts, the conflicting fields fall back to their built-in defaults with a diagnostic, while a conflict in an explicit root startup argument fails the startup. The former `waitTimeoutMs` field has been removed; that key in a configuration file is treated as an unknown field and ignored with a diagnostic. Subagents inherit the same configuration.
 
 ### Bridge runtime
 

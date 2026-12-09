@@ -188,7 +188,6 @@ function setup(onGracefulClose?: (rpc: FakeRpcClient) => void): {
       maxDepth: 2,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 1_000,
     },
     idFactory: () => CHILD_ID,
   });

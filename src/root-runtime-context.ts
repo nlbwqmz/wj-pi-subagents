@@ -1,13 +1,15 @@
 import { readFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { resolvePiAgentDir } from "./pi-agent-dir.ts";
+import { DEFAULT_WAIT_LIMITS, WAIT_LIMITS_ENVELOPE } from "./wait-limits.ts";
 
 /** 根会话启动时固定的数量配置字段。 */
 export const RUNTIME_CONFIG_FIELDS = [
   "maxDepth",
   "maxChildrenPerAgent",
   "maxAgentsPerTree",
-  "waitTimeoutMs",
+  "waitTimeoutMinMs",
+  "waitTimeoutMaxMs",
 ] as const;
 
 export type RuntimeConfigField = (typeof RUNTIME_CONFIG_FIELDS)[number];
@@ -16,14 +18,16 @@ export interface RuntimeConfig {
   readonly maxDepth: number;
   readonly maxChildrenPerAgent: number;
   readonly maxAgentsPerTree: number;
-  readonly waitTimeoutMs: number;
+  readonly waitTimeoutMinMs: number;
+  readonly waitTimeoutMaxMs: number;
 }
 
 export const DEFAULT_RUNTIME_CONFIG: RuntimeConfig = Object.freeze({
   maxDepth: 2,
   maxChildrenPerAgent: 4,
   maxAgentsPerTree: 16,
-  waitTimeoutMs: 60_000,
+  waitTimeoutMinMs: DEFAULT_WAIT_LIMITS.minMs,
+  waitTimeoutMaxMs: DEFAULT_WAIT_LIMITS.maxMs,
 });
 
 export interface RuntimeConfigLimit {
@@ -35,7 +39,8 @@ export const RUNTIME_CONFIG_LIMITS: Readonly<Record<RuntimeConfigField, RuntimeC
   maxDepth: Object.freeze({ min: 1, max: 8 }),
   maxChildrenPerAgent: Object.freeze({ min: 1, max: 16 }),
   maxAgentsPerTree: Object.freeze({ min: 1, max: 64 }),
-  waitTimeoutMs: Object.freeze({ min: 10_000, max: 600_000 }),
+  waitTimeoutMinMs: Object.freeze({ min: WAIT_LIMITS_ENVELOPE.min, max: WAIT_LIMITS_ENVELOPE.max }),
+  waitTimeoutMaxMs: Object.freeze({ min: WAIT_LIMITS_ENVELOPE.min, max: WAIT_LIMITS_ENVELOPE.max }),
 });
 
 export const RUNTIME_INTERNAL_ENV_KEYS = Object.freeze({
@@ -46,12 +51,21 @@ export const RUNTIME_INTERNAL_ENV_KEYS = Object.freeze({
   maxDepth: "WJ_PI_SUBAGENTS_MAX_DEPTH",
   maxChildrenPerAgent: "WJ_PI_SUBAGENTS_MAX_CHILDREN_PER_AGENT",
   maxAgentsPerTree: "WJ_PI_SUBAGENTS_MAX_AGENTS_PER_TREE",
-  waitTimeoutMs: "WJ_PI_SUBAGENTS_WAIT_TIMEOUT_MS",
+  waitTimeoutMinMs: "WJ_PI_SUBAGENTS_WAIT_TIMEOUT_MIN_MS",
+  waitTimeoutMaxMs: "WJ_PI_SUBAGENTS_WAIT_TIMEOUT_MAX_MS",
   managementEnabled: "WJ_PI_SUBAGENTS_MANAGEMENT_ENABLED",
   templateId: "WJ_PI_SUBAGENTS_TEMPLATE_ID",
   name: "WJ_PI_SUBAGENTS_AGENT_NAME",
   protocolVersion: "WJ_PI_SUBAGENTS_PROTOCOL_VERSION",
 });
+
+/**
+ * 已退役的内部环境键：不再写入子环境，但必须从根环境快照与派生子进程
+ * 启动环境中剥离，避免父进程残留的旧变量被当成普通环境变量传入。
+ */
+export const RETIRED_RUNTIME_ENV_KEYS = Object.freeze([
+  "WJ_PI_SUBAGENTS_WAIT_TIMEOUT_MS",
+] as const);
 
 /** 每一跳本地监督连接独有，捕获根环境或创建下一代时必须剥离。 */
 export const RUNTIME_EPHEMERAL_ENV_KEYS = Object.freeze({
@@ -77,7 +91,8 @@ export type RuntimeConfigDiagnosticReason =
   | "invalid_json"
   | "invalid_shape"
   | "invalid_value"
-  | "unknown_field";
+  | "unknown_field"
+  | "inconsistent_bounds";
 
 /** 配置诊断只保存逻辑来源和安全摘要，不保存路径、正文或底层异常。 */
 export interface RuntimeConfigDiagnostic {
@@ -125,7 +140,8 @@ export interface ChildRuntimeMetadata extends ChildRuntimeIdentity {
   readonly maxDepth: number;
   readonly maxChildrenPerAgent: number;
   readonly maxAgentsPerTree: number;
-  readonly waitTimeoutMs: number;
+  readonly waitTimeoutMinMs: number;
+  readonly waitTimeoutMaxMs: number;
   readonly managementEnabled: boolean;
   readonly protocolVersion?: string;
 }
@@ -198,6 +214,7 @@ function snapshotEnvironment(input: EnvironmentInput): Readonly<Record<string, s
   try {
     for (const [key, value] of Object.entries(source)) {
       if (isEphemeralEnvironmentKey(key)) continue;
+      if (isRetiredEnvironmentKey(key)) continue;
       if (value !== undefined) {
         Object.defineProperty(snapshot, key, {
           configurable: true,
@@ -237,15 +254,13 @@ function appendInternalEnvironmentMetadata(
   target: Record<string, string>,
   metadata: ChildRuntimeMetadata,
 ): void {
-  const caseInsensitive = process.platform === "win32";
   const internalKeys = [
     ...Object.values(RUNTIME_INTERNAL_ENV_KEYS),
     ...Object.values(RUNTIME_EPHEMERAL_ENV_KEYS),
+    ...RETIRED_RUNTIME_ENV_KEYS,
   ];
   for (const existingKey of Object.keys(target)) {
-    if (internalKeys.some((key) => caseInsensitive
-      ? key.toLowerCase() === existingKey.toLowerCase()
-      : key === existingKey)) {
+    if (internalKeys.some((key) => environmentKeyMatches(existingKey, key))) {
       delete target[existingKey];
     }
   }
@@ -262,11 +277,18 @@ function appendInternalEnvironmentMetadata(
   }
 }
 
-function isEphemeralEnvironmentKey(key: string): boolean {
-  const caseInsensitive = process.platform === "win32";
-  return Object.values(RUNTIME_EPHEMERAL_ENV_KEYS).some((candidate) => caseInsensitive
+function environmentKeyMatches(key: string, candidate: string): boolean {
+  return process.platform === "win32"
     ? candidate.toLowerCase() === key.toLowerCase()
-    : candidate === key);
+    : candidate === key;
+}
+
+function isEphemeralEnvironmentKey(key: string): boolean {
+  return Object.values(RUNTIME_EPHEMERAL_ENV_KEYS).some((candidate) => environmentKeyMatches(key, candidate));
+}
+
+function isRetiredEnvironmentKey(key: string): boolean {
+  return RETIRED_RUNTIME_ENV_KEYS.some((candidate) => environmentKeyMatches(key, candidate));
 }
 
 function isRuntimeConfigField(value: string): value is RuntimeConfigField {
@@ -424,6 +446,19 @@ function diagnosticForUnknownField(source: "project" | "user", field: string): R
   });
 }
 
+function diagnosticForInconsistentBounds(
+  source: "project" | "user",
+  field: RuntimeConfigField,
+): RuntimeConfigDiagnostic {
+  return Object.freeze({
+    code: "runtime_config_diagnostic",
+    source,
+    field,
+    reason: "inconsistent_bounds",
+    adoptedValue: DEFAULT_RUNTIME_CONFIG[field],
+  });
+}
+
 interface CapturedRuntimeConfigInputs {
   readonly cwd: string;
   readonly projectTrust: boolean;
@@ -480,7 +515,8 @@ function resolveRuntimeConfigInternal(
     maxDepth: "builtin_default",
     maxChildrenPerAgent: "builtin_default",
     maxAgentsPerTree: "builtin_default",
-    waitTimeoutMs: "builtin_default",
+    waitTimeoutMinMs: "builtin_default",
+    waitTimeoutMaxMs: "builtin_default",
   };
 
   for (const field of RUNTIME_CONFIG_FIELDS) {
@@ -525,6 +561,27 @@ function resolveRuntimeConfigInternal(
     sources[field] = selected;
   }
 
+  // 逐字段校验完成后再检查跨字段一致性：显式根参数的冲突直接拒绝启动；
+  // 项目/用户配置的冲突则整体回退内置默认，并对涉及的配置层字段逐项诊断。
+  if (values.waitTimeoutMinMs > values.waitTimeoutMaxMs) {
+    const explicitMin = explicit !== undefined && own(explicit, "waitTimeoutMinMs");
+    const explicitMax = explicit !== undefined && own(explicit, "waitTimeoutMaxMs");
+    if (explicitMin || explicitMax) {
+      throw new InvalidRootRuntimeConfigError(
+        explicitMin ? "waitTimeoutMinMs" : "waitTimeoutMaxMs",
+        "等待时长下限不得大于上限",
+      );
+    }
+    for (const field of ["waitTimeoutMinMs", "waitTimeoutMaxMs"] as const) {
+      const source = sources[field];
+      if (source === "project" || source === "user") {
+        diagnostics.push(diagnosticForInconsistentBounds(source, field));
+        sources[field] = "builtin_default_after_invalid_layer";
+      }
+      values[field] = DEFAULT_RUNTIME_CONFIG[field];
+    }
+  }
+
   return {
     config: freezeRecord(values),
     sources: freezeRecord(sources),
@@ -552,7 +609,8 @@ function createChildMetadata(
     maxDepth: config.maxDepth,
     maxChildrenPerAgent: config.maxChildrenPerAgent,
     maxAgentsPerTree: config.maxAgentsPerTree,
-    waitTimeoutMs: config.waitTimeoutMs,
+    waitTimeoutMinMs: config.waitTimeoutMinMs,
+    waitTimeoutMaxMs: config.waitTimeoutMaxMs,
     managementEnabled: identity.managementEnabled !== false,
     ...(identity.templateId === undefined ? {} : { templateId: identity.templateId }),
     ...(identity.name === undefined ? {} : { name: identity.name }),
@@ -728,6 +786,8 @@ export function formatRuntimeConfigDiagnostic(diagnostic: RuntimeConfigDiagnosti
       return `${source} config has an invalid structure; using default value ${String(diagnostic.adoptedValue)} for ${field}`;
     case "invalid_value":
       return `${source} config field ${field} has an invalid value; using default value ${String(diagnostic.adoptedValue)}`;
+    case "inconsistent_bounds":
+      return `${source} config field ${field} conflicts with the other wait timeout bound; using default value ${String(diagnostic.adoptedValue)}`;
   }
 }
 

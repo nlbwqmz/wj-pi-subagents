@@ -317,7 +317,7 @@ export type AppliedLifecycleFact = AgentLifecycleEvent & {
 export interface TreeControllerOptions {
   readonly config: Pick<
     RuntimeConfig,
-    "maxDepth" | "maxChildrenPerAgent" | "maxAgentsPerTree" | "waitTimeoutMs"
+    "maxDepth" | "maxChildrenPerAgent" | "maxAgentsPerTree"
   >;
   readonly idFactory?: () => string;
   readonly now?: () => Date;
@@ -609,7 +609,7 @@ function eventFaultCode(event: FailureEvent, fallback: AgentFaultCode): AgentFau
 export class TreeController {
   private readonly config: Readonly<Pick<
     RuntimeConfig,
-    "maxDepth" | "maxChildrenPerAgent" | "maxAgentsPerTree" | "waitTimeoutMs"
+    "maxDepth" | "maxChildrenPerAgent" | "maxAgentsPerTree"
   >>;
   private readonly idFactory: () => string;
   private readonly now: () => Date;
@@ -631,7 +631,6 @@ export class TreeController {
       maxDepth: options.config.maxDepth,
       maxChildrenPerAgent: options.config.maxChildrenPerAgent,
       maxAgentsPerTree: options.config.maxAgentsPerTree,
-      waitTimeoutMs: options.config.waitTimeoutMs,
     });
     this.idFactory = options.idFactory ?? randomUUID;
     this.now = options.now ?? (() => new Date());

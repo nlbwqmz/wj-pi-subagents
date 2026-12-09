@@ -66,7 +66,6 @@ function makeTree(): TreeController {
       maxDepth: 3,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 10_000,
     },
     idFactory: () => ids[next++] ?? GRANDCHILD_ID,
   });

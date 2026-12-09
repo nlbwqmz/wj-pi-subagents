@@ -333,7 +333,8 @@ Confirm the existing implementation and constraints first, then make the changes
   "maxDepth": 2,
   "maxChildrenPerAgent": 4,
   "maxAgentsPerTree": 16,
-  "waitTimeoutMs": 60000
+  "waitTimeoutMinMs": 10000,
+  "waitTimeoutMaxMs": 600000
 }
 ```
 
@@ -342,9 +343,12 @@ Confirm the existing implementation and constraints first, then make the changes
 | `maxDepth` | `2` | `1..8` | 子代理最大深度；根会话为第 0 级 |
 | `maxChildrenPerAgent` | `4` | `1..16` | 每个代理可保有的直接子级数量 |
 | `maxAgentsPerTree` | `16` | `1..64` | 整棵树中未终止的子代理数量 |
-| `waitTimeoutMs` | `60000` | `10000..600000` | 默认等待时长（毫秒） |
+| `waitTimeoutMinMs` | `10000` | `10000..1800000` | `wait_agent` 允许的最小等待时长（毫秒） |
+| `waitTimeoutMaxMs` | `600000` | `10000..1800000` | `wait_agent` 允许的最大等待时长（毫秒） |
 
 运行时配置在根会话启动时读取。修改后需退出并重启 Pi；`/reload` 不会重新读取这些配置。
+
+省略 `timeout_ms` 时，默认等待时长为 `ceil((waitTimeoutMinMs + waitTimeoutMaxMs) / 2)` 毫秒 —— 采用上表默认值时为 `305000`，而在引入这两个字段之前该默认值为 `60000`。两者取相同值表示固定等待时长。`waitTimeoutMinMs` 不得大于 `waitTimeoutMaxMs`；项目或用户配置与其冲突时，冲突字段会回退到内置默认值并给出诊断，而显式根启动参数冲突会导致启动失败。原 `waitTimeoutMs` 字段已移除：配置文件中的该键会被当作未知字段，忽略并给出诊断。子代理继承同一配置。
 
 ### 桥接运行时
 

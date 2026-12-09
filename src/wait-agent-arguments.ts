@@ -2,10 +2,17 @@ import {
   CANONICAL_AGENT_UUID_PATTERN_SOURCE,
   isCanonicalAgentUuid,
 } from "./agent-snapshot-codec.ts";
+import {
+  DEFAULT_WAIT_LIMITS,
+  WAIT_LIMITS_ENVELOPE,
+  isValidWaitTimeout,
+  type WaitLimits,
+} from "./wait-limits.ts";
 
-export const WAIT_AGENT_MIN_TIMEOUT_MS = 10_000;
-export const WAIT_AGENT_MAX_TIMEOUT_MS = 600_000;
-export const WAIT_AGENT_DEFAULT_TIMEOUT_MS = 60_000;
+/** 未配置时的最小可接受等待时长；保留为内置上下限别名以减少 import 改动。 */
+export const WAIT_AGENT_MIN_TIMEOUT_MS = DEFAULT_WAIT_LIMITS.minMs;
+/** 未配置时的最大可接受等待时长；保留为内置上下限别名以减少 import 改动。 */
+export const WAIT_AGENT_MAX_TIMEOUT_MS = DEFAULT_WAIT_LIMITS.maxMs;
 export const WAIT_AGENT_MAX_TARGETS = 64;
 export const WAIT_AGENT_UUID_PATTERN_SOURCE = CANONICAL_AGENT_UUID_PATTERN_SOURCE;
 
@@ -30,8 +37,8 @@ export type WaitAgentArgumentIssue =
   | Readonly<{
       field: "timeout_ms";
       reason: "out_of_range";
-      min: typeof WAIT_AGENT_MIN_TIMEOUT_MS;
-      max: typeof WAIT_AGENT_MAX_TIMEOUT_MS;
+      min: number;
+      max: number;
       received: number;
     }>;
 
@@ -41,13 +48,17 @@ export type WaitAgentInputResult =
 
 const ALLOWED_WAIT_AGENT_KEYS = new Set(["agent_ids", "timeout_ms"]);
 
-export function isValidWaitAgentTimeout(value: unknown): value is number {
-  return Number.isSafeInteger(value)
-    && (value as number) >= WAIT_AGENT_MIN_TIMEOUT_MS
-    && (value as number) <= WAIT_AGENT_MAX_TIMEOUT_MS;
+export function isValidWaitAgentTimeout(
+  value: unknown,
+  limits: WaitLimits = DEFAULT_WAIT_LIMITS,
+): value is number {
+  return isValidWaitTimeout(value, limits);
 }
 
-export function parseWaitAgentInput(value: unknown): WaitAgentInputResult {
+export function parseWaitAgentInput(
+  value: unknown,
+  limits: WaitLimits = DEFAULT_WAIT_LIMITS,
+): WaitAgentInputResult {
   try {
     const candidate = plainDataRecord(value);
     if (candidate === undefined) {
@@ -96,12 +107,12 @@ export function parseWaitAgentInput(value: unknown): WaitAgentInputResult {
       if (!Number.isSafeInteger(timeout)) {
         return issue({ field: "timeout_ms", reason: "not_integer" });
       }
-      if (!isValidWaitAgentTimeout(timeout)) {
+      if (!isValidWaitAgentTimeout(timeout, limits)) {
         return issue({
           field: "timeout_ms",
           reason: "out_of_range",
-          min: WAIT_AGENT_MIN_TIMEOUT_MS,
-          max: WAIT_AGENT_MAX_TIMEOUT_MS,
+          min: limits.minMs,
+          max: limits.maxMs,
           received: timeout as number,
         });
       }
@@ -119,16 +130,22 @@ export function parseWaitAgentInput(value: unknown): WaitAgentInputResult {
   }
 }
 
-export function parseWaitAgentToolInput(value: unknown): WaitAgentInputResult {
+export function parseWaitAgentToolInput(
+  value: unknown,
+  limits: WaitLimits = DEFAULT_WAIT_LIMITS,
+): WaitAgentInputResult {
   try {
-    return parseWaitAgentInput(coerceWaitAgentToolInput(value));
+    return parseWaitAgentInput(coerceWaitAgentToolInput(value), limits);
   } catch {
     return issue({ field: "arguments", reason: "not_object" });
   }
 }
 
-export function normalizeWaitAgentInput(value: unknown): WaitAgentInput | undefined {
-  const parsed = parseWaitAgentInput(value);
+export function normalizeWaitAgentInput(
+  value: unknown,
+  limits: WaitLimits = DEFAULT_WAIT_LIMITS,
+): WaitAgentInput | undefined {
+  const parsed = parseWaitAgentInput(value, limits);
   return parsed.ok ? parsed.value : undefined;
 }
 
@@ -187,12 +204,14 @@ export function normalizeWaitAgentArgumentIssue(value: unknown): WaitAgentArgume
       const min = readOwnDataValue(record, "min");
       const max = readOwnDataValue(record, "max");
       const received = readOwnDataValue(record, "received");
+      // 边界由当前等待策略决定，这里只校验信任边界内不变量，不要求等于固定常量。
       return hasExactOwnDataKeys(record, ["field", "reason", "min", "max", "received"])
-        && min === WAIT_AGENT_MIN_TIMEOUT_MS
-        && max === WAIT_AGENT_MAX_TIMEOUT_MS
+        && isEnvelopeBound(min)
+        && isEnvelopeBound(max)
+        && (min as number) <= (max as number)
         && Number.isSafeInteger(received)
-        && ((received as number) < WAIT_AGENT_MIN_TIMEOUT_MS || (received as number) > WAIT_AGENT_MAX_TIMEOUT_MS)
-        ? Object.freeze({ field, reason, min, max, received: received as number })
+        && ((received as number) < (min as number) || (received as number) > (max as number))
+        ? Object.freeze({ field, reason, min: min as number, max: max as number, received: received as number })
         : undefined;
     }
     return undefined;
@@ -219,7 +238,11 @@ export function waitAgentArgumentIssueMessage(issue: WaitAgentArgumentIssue): st
     }
     return `wait_agent.agent_ids[${issue.index}] must be a lowercase canonical UUID`;
   }
-  return `wait_agent.timeout_ms must be an integer between ${WAIT_AGENT_MIN_TIMEOUT_MS} and ${WAIT_AGENT_MAX_TIMEOUT_MS}`;
+  if (issue.reason === "not_integer") {
+    return `wait_agent.timeout_ms must be an integer between ${WAIT_AGENT_MIN_TIMEOUT_MS} and ${WAIT_AGENT_MAX_TIMEOUT_MS}`;
+  }
+  if (issue.min === issue.max) return `wait_agent.timeout_ms must be ${issue.min}`;
+  return `wait_agent.timeout_ms must be an integer between ${issue.min} and ${issue.max}`;
 }
 
 function coerceWaitAgentToolInput(value: unknown): unknown {
@@ -262,4 +285,11 @@ function hasExactOwnDataKeys(record: Record<string, unknown>, expected: readonly
       const descriptor = Object.getOwnPropertyDescriptor(record, key);
       return descriptor !== undefined && "value" in descriptor;
     });
+}
+
+/** 动态边界必须落在硬边界内，避免伪造诊断把任意数字带入渲染。 */
+function isEnvelopeBound(value: unknown): value is number {
+  return Number.isSafeInteger(value)
+    && (value as number) >= WAIT_LIMITS_ENVELOPE.min
+    && (value as number) <= WAIT_LIMITS_ENVELOPE.max;
 }

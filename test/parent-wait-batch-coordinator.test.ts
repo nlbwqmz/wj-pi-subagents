@@ -86,7 +86,6 @@ function makeController(): {
       maxDepth: 3,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 10_000,
     },
     idFactory: () => agentIds[allocated++]!,
   });
@@ -159,11 +158,16 @@ function customBatchContext(
 
 function stubController(
   waitAgents: (input: unknown, signal?: AbortSignal) => Promise<unknown>,
+  limits: { readonly minMs: number; readonly maxMs: number } = {
+    minMs: 10_000,
+    maxMs: 600_000,
+  },
 ): AgentController {
   return {
     waitAgents,
     getAgentStatus: () => ({ ok: true, data: {} }),
     getWaitTimeoutMs: () => 60_000,
+    getWaitLimits: () => limits,
   } as unknown as AgentController;
 }
 
@@ -200,6 +204,10 @@ test("wait_agent 批次 timeout 按各调用重投影目标 ID", async () => {
   const [firstResult, secondResult] = await Promise.all([first, second]);
 
   assert.equal(calls.length, 1);
+  assert.equal(
+    (calls[0] as { readonly timeout_ms?: number } | undefined)?.timeout_ms,
+    30_000,
+  );
   assert.equal(firstResult.ok, true);
   assert.equal(secondResult.ok, true);
   if (firstResult.ok) assert.deepEqual(firstResult.data, {
@@ -239,6 +247,134 @@ test("wait_agent 批次 union 超过目标上限时退回独立调用", async ()
     assert.equal(result.data.outcome, "timeout");
     assert.deepEqual(result.data.agent_ids, firstIds);
   }
+});
+
+test("wait_agent 批次取各调用最小超时且默认值来自控制器", async () => {
+  const calls: Array<{ readonly agent_ids: readonly string[]; readonly timeout_ms?: number }> = [];
+  const controller = stubController(async (input) => {
+    const value = input as { readonly agent_ids: readonly string[]; readonly timeout_ms?: number };
+    calls.push(value);
+    return {
+      ok: true,
+      data: { agent_ids: value.agent_ids, outcome: "timeout" },
+    };
+  });
+  const coordinator = new ParentWaitBatchCoordinator();
+  const context = {
+    sessionManager: {
+      getBranch: () => [{
+        type: "message",
+        id: "assistant-message-min-timeout",
+        message: {
+          role: "assistant",
+          content: [{
+            type: "toolCall",
+            id: "wait-call-min-1",
+            name: "wait_agent",
+            arguments: { agent_ids: [FIRST_AGENT_ID], timeout_ms: "40000" },
+          }, {
+            type: "toolCall",
+            id: "wait-call-min-2",
+            name: "wait_agent",
+            arguments: { agent_ids: [SECOND_AGENT_ID], timeout_ms: "20000" },
+          }],
+        },
+      }],
+    },
+  };
+
+  const first = coordinator.wait(
+    controller,
+    "wait-call-min-1",
+    { agent_ids: [FIRST_AGENT_ID], timeout_ms: 40_000 },
+    undefined,
+    context,
+  );
+  const second = coordinator.wait(
+    controller,
+    "wait-call-min-2",
+    { agent_ids: [SECOND_AGENT_ID], timeout_ms: 20_000 },
+    undefined,
+    context,
+  );
+  await Promise.all([first, second]);
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.timeout_ms, 20_000);
+  assert.deepEqual(calls[0]?.agent_ids, [FIRST_AGENT_ID, SECOND_AGENT_ID]);
+
+  // 省略 timeout 的批次仍取控制器派生的默认等待时长。
+  const defaultContext = {
+    sessionManager: {
+      getBranch: () => [{
+        type: "message",
+        id: "assistant-message-default-timeout",
+        message: {
+          role: "assistant",
+          content: [{
+            type: "toolCall",
+            id: "wait-call-default-1",
+            name: "wait_agent",
+            arguments: { agent_ids: [FIRST_AGENT_ID] },
+          }, {
+            type: "toolCall",
+            id: "wait-call-default-2",
+            name: "wait_agent",
+            arguments: { agent_ids: [SECOND_AGENT_ID] },
+          }],
+        },
+      }],
+    },
+  };
+  const third = coordinator.wait(
+    controller,
+    "wait-call-default-1",
+    { agent_ids: [FIRST_AGENT_ID] },
+    undefined,
+    defaultContext,
+  );
+  const fourth = coordinator.wait(
+    controller,
+    "wait-call-default-2",
+    { agent_ids: [SECOND_AGENT_ID] },
+    undefined,
+    defaultContext,
+  );
+  await Promise.all([third, fourth]);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1]?.timeout_ms, 60_000);
+  assert.deepEqual(calls[1]?.agent_ids, [FIRST_AGENT_ID, SECOND_AGENT_ID]);
+});
+
+test("wait_agent 越界诊断携带控制器动态等待边界", async () => {
+  const limits = { minMs: 20_000, maxMs: 40_000 };
+  const calls: unknown[] = [];
+  const controller = stubController(async (input) => {
+    calls.push(input);
+    return { ok: true, data: { agent_ids: [], outcome: "timeout" } };
+  }, limits);
+  const coordinator = new ParentWaitBatchCoordinator();
+
+  const result = await coordinator.wait(
+    controller,
+    "wait-call-1",
+    { agent_ids: [FIRST_AGENT_ID], timeout_ms: 10_000 },
+    undefined,
+    batchContext(),
+  );
+
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.equal(result.error.code, "invalid_argument");
+    assert.deepEqual(result.error.details, {
+      field: "timeout_ms",
+      reason: "out_of_range",
+      min: 20_000,
+      max: 40_000,
+      received: 10_000,
+    });
+  }
+  assert.equal(calls.length, 0);
 });
 
 test("wait_agent 批次取消传播 Operation aborted 且不改变目标状态", async () => {

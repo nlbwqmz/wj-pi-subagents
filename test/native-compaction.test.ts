@@ -82,7 +82,6 @@ async function startHarness(initialState: Record<string, unknown> = {
       maxDepth: 2,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 1_000,
     },
     idFactory: () => CHILD_ID,
   });

@@ -113,6 +113,7 @@ test("子代理只追加受控内部元数据，不把模板环境覆盖带入�
       EXISTING: "value",
       WJ_PI_SUBAGENTS_AGENT_ID: "forged-agent",
       WJ_PI_SUBAGENTS_PROTOCOL_VERSION: "forged-version",
+      WJ_PI_SUBAGENTS_WAIT_TIMEOUT_MS: "1",
     },
     controllerMetadata,
   });
@@ -138,10 +139,16 @@ test("子代理只追加受控内部元数据，不把模板环境覆盖带入�
   assert.equal(child.metadata.parentAgentId, "parent-id");
   assert.equal(child.metadata.depth, 1);
   assert.equal(child.metadata.maxDepth, 2);
+  assert.equal(child.metadata.waitTimeoutMinMs, 10_000);
+  assert.equal(child.metadata.waitTimeoutMaxMs, 600_000);
   assert.equal(child.metadata.rootId, "fixed-root");
   assert.equal(child.metadata.protocolVersion, "1");
   assert.equal(child.environment.WJ_PI_SUBAGENTS_AGENT_ID, "child-id");
   assert.equal(child.environment.WJ_PI_SUBAGENTS_PROTOCOL_VERSION, "1");
+  assert.equal(child.environment.WJ_PI_SUBAGENTS_WAIT_TIMEOUT_MIN_MS, "10000");
+  assert.equal(child.environment.WJ_PI_SUBAGENTS_WAIT_TIMEOUT_MAX_MS, "600000");
+  // 退役键既不能从快照带入，也不能被当作普通环境变量传递。
+  assert.equal(child.environment.WJ_PI_SUBAGENTS_WAIT_TIMEOUT_MS, undefined);
   assert.notEqual(child.environment, root.environment);
   assert.doesNotMatch(JSON.stringify(child), /top-secret|PI_SECRET_CANARY/);
 });
@@ -205,7 +212,8 @@ test("根参数、可信项目、用户配置按字段优先级解析并冻结�
       maxDepth: 6,
       maxChildrenPerAgent: 8,
       maxAgentsPerTree: 20,
-      waitTimeoutMs: 120_000,
+      waitTimeoutMinMs: 120_000,
+      waitTimeoutMaxMs: 300_000,
     })],
   ])));
 
@@ -213,13 +221,15 @@ test("根参数、可信项目、用户配置按字段优先级解析并冻结�
     maxDepth: 3,
     maxChildrenPerAgent: 7,
     maxAgentsPerTree: 20,
-    waitTimeoutMs: 120_000,
+    waitTimeoutMinMs: 120_000,
+    waitTimeoutMaxMs: 300_000,
   });
   assert.deepEqual(result.sources, {
     maxDepth: "root_argument",
     maxChildrenPerAgent: "project",
     maxAgentsPerTree: "user",
-    waitTimeoutMs: "user",
+    waitTimeoutMinMs: "user",
+    waitTimeoutMaxMs: "user",
   });
   assert.deepEqual(result.diagnostics, []);
   assert.throws(() => Object.assign(result.config, { maxDepth: 8 }), TypeError);
@@ -232,7 +242,8 @@ test("所有字段都有显式根参数时不读取低优先级配置", () => {
       maxDepth: 3,
       maxChildrenPerAgent: 5,
       maxAgentsPerTree: 20,
-      waitTimeoutMs: 20_000,
+      waitTimeoutMinMs: 20_000,
+      waitTimeoutMaxMs: 40_000,
     },
     projectTrust: true,
   }, {
@@ -306,7 +317,9 @@ test("配置文件不可读时受影响字段采用默认值且不暴露底层�
 
   assert.equal(result.config.maxDepth, 2);
   assert.equal(result.config.maxAgentsPerTree, 16);
-  assert.equal(result.diagnostics.length, 4);
+  assert.equal(result.config.waitTimeoutMinMs, 10_000);
+  assert.equal(result.config.waitTimeoutMaxMs, 600_000);
+  assert.equal(result.diagnostics.length, 5);
   const serialized = JSON.stringify(result.diagnostics);
   assert.doesNotMatch(serialized, /private|secret|config-token|EACCES/);
 });
@@ -331,9 +344,10 @@ test("坏 JSON、不可读文件和未知字段只产生脱敏 UI 诊断", () =>
     maxDepth: 2,
     maxChildrenPerAgent: 4,
     maxAgentsPerTree: 16,
-    waitTimeoutMs: 60_000,
+    waitTimeoutMinMs: 10_000,
+    waitTimeoutMaxMs: 600_000,
   });
-  assert.equal(result.diagnostics.length, 4);
+  assert.equal(result.diagnostics.length, 5);
   const text = formatRuntimeConfigDiagnostics(result.diagnostics);
   assert.doesNotMatch(text, /secret|SECRET-123|broken-json/);
   assert.equal(paths.length, 1);
@@ -388,7 +402,9 @@ test("显式根参数类型、整数性和边界错误拒绝启动", () => {
     ["maxDepth", 0],
     ["maxChildrenPerAgent", 1.5],
     ["maxAgentsPerTree", "16"],
-    ["waitTimeoutMs", 600_001],
+    ["waitTimeoutMinMs", 9_999],
+    ["waitTimeoutMinMs", 10_000.5],
+    ["waitTimeoutMaxMs", 1_800_001],
   ] as const) {
     assert.throws(
       () => resolveRuntimeConfig({ rootArguments: { [field]: value } }),
@@ -411,20 +427,22 @@ test("显式根参数类型、整数性和边界错误拒绝启动", () => {
   );
 });
 
-test("四个配额字段接受规范规定的边界值", () => {
+test("五个配额字段接受规范规定的边界值", () => {
   const result = resolveRuntimeConfig({
     rootArguments: {
       maxDepth: 1,
       maxChildrenPerAgent: 16,
       maxAgentsPerTree: 64,
-      waitTimeoutMs: 600_000,
+      waitTimeoutMinMs: 10_000,
+      waitTimeoutMaxMs: 1_800_000,
     },
   });
   assert.deepEqual(result.config, {
     maxDepth: 1,
     maxChildrenPerAgent: 16,
     maxAgentsPerTree: 64,
-    waitTimeoutMs: 600_000,
+    waitTimeoutMinMs: 10_000,
+    waitTimeoutMaxMs: 1_800_000,
   });
 });
 
@@ -442,14 +460,20 @@ test("配置文件只从固定项目和用户位置读取 UTF-8 JSON", () => {
   };
   const result = resolveRuntimeConfig(options, configReader(new Map([
     [paths.project, `\ufeff${JSON.stringify({ maxDepth: 4, maxChildrenPerAgent: 9 })}`],
-    [paths.user, JSON.stringify({ maxDepth: 5, maxAgentsPerTree: 32, waitTimeoutMs: 90_000 })],
+    [paths.user, JSON.stringify({
+      maxDepth: 5,
+      maxAgentsPerTree: 32,
+      waitTimeoutMinMs: 90_000,
+      waitTimeoutMaxMs: 240_000,
+    })],
   ]), observedPaths));
 
   assert.deepEqual(result.config, {
     maxDepth: 4,
     maxChildrenPerAgent: 9,
     maxAgentsPerTree: 32,
-    waitTimeoutMs: 90_000,
+    waitTimeoutMinMs: 90_000,
+    waitTimeoutMaxMs: 240_000,
   });
   assert.deepEqual(observedPaths, [paths.project, paths.user]);
 });
@@ -488,12 +512,13 @@ test("用户级配置从 PI_CODING_AGENT_DIR 读取，~ 展开为 home 且空串
     projectTrust: false,
     environment: { [PI_AGENT_DIR_ENV_KEY]: customAgentDir },
   }, configReader(new Map([
-    [customPath, JSON.stringify({ maxDepth: 6, waitTimeoutMs: 30_000 })],
+    [customPath, JSON.stringify({ maxDepth: 6, waitTimeoutMinMs: 30_000, waitTimeoutMaxMs: 60_000 })],
     [decoyPath, JSON.stringify({ maxDepth: 3 })],
   ]), observedPaths));
 
   assert.equal(result.config.maxDepth, 6);
-  assert.equal(result.config.waitTimeoutMs, 30_000);
+  assert.equal(result.config.waitTimeoutMinMs, 30_000);
+  assert.equal(result.config.waitTimeoutMaxMs, 60_000);
   assert.equal(result.sources.maxDepth, "user");
   assert.deepEqual(observedPaths, [customPath]);
 
@@ -514,6 +539,124 @@ test("用户级配置从 PI_CODING_AGENT_DIR 读取，~ 展开为 home 且空串
     environment: { [PI_AGENT_DIR_ENV_KEY]: "" },
   }, configReader(new Map(), emptyObserved));
   assert.deepEqual(emptyObserved, [decoyPath]);
+});
+
+test("等待上下限字段只接受硬边界内整数，非法值逐字段回退默认", () => {
+  const cwd = fixtureCwd("workspace", "invalid-wait-bounds");
+  const paths = configFilePaths(cwd);
+  const result = resolveRuntimeConfig({
+    cwd,
+    projectTrust: true,
+    environment: userEnvironment(),
+  }, configReader(new Map([
+    [paths.project, JSON.stringify({
+      waitTimeoutMinMs: 9_999,
+      waitTimeoutMaxMs: 1_800_001,
+    })],
+  ])));
+
+  assert.equal(result.config.waitTimeoutMinMs, 10_000);
+  assert.equal(result.config.waitTimeoutMaxMs, 600_000);
+  assert.equal(result.sources.waitTimeoutMinMs, "builtin_default_after_invalid_layer");
+  assert.equal(result.sources.waitTimeoutMaxMs, "builtin_default_after_invalid_layer");
+  assert.deepEqual(
+    result.diagnostics.map((item) => [item.field, item.reason, item.adoptedValue]),
+    [
+      ["waitTimeoutMinMs", "invalid_value", 10_000],
+      ["waitTimeoutMaxMs", "invalid_value", 600_000],
+    ],
+  );
+
+  const fractionalCwd = fixtureCwd("workspace", "fractional-wait-bounds");
+  const fractionalPaths = configFilePaths(fractionalCwd);
+  const fractional = resolveRuntimeConfig({
+    cwd: fractionalCwd,
+    projectTrust: true,
+    environment: userEnvironment(),
+  }, configReader(new Map([
+    [fractionalPaths.project, JSON.stringify({ waitTimeoutMinMs: 10_000.5 })],
+  ])));
+  assert.equal(fractional.config.waitTimeoutMinMs, 10_000);
+  assert.equal(fractional.diagnostics.length, 1);
+  assert.equal(fractional.diagnostics[0]?.reason, "invalid_value");
+});
+
+test("项目/用户配置的等待上下限冲突时整体回退并逐项诊断", () => {
+  const cwd = fixtureCwd("workspace", "inconsistent-wait-bounds");
+  const paths = configFilePaths(cwd);
+  const result = resolveRuntimeConfig({
+    cwd,
+    projectTrust: true,
+    environment: userEnvironment(),
+  }, configReader(new Map([
+    [paths.project, JSON.stringify({ waitTimeoutMinMs: 400_000 })],
+    [paths.user, JSON.stringify({ waitTimeoutMaxMs: 200_000 })],
+  ])));
+
+  assert.equal(result.config.waitTimeoutMinMs, 10_000);
+  assert.equal(result.config.waitTimeoutMaxMs, 600_000);
+  assert.equal(result.sources.waitTimeoutMinMs, "builtin_default_after_invalid_layer");
+  assert.equal(result.sources.waitTimeoutMaxMs, "builtin_default_after_invalid_layer");
+  assert.deepEqual(
+    result.diagnostics.map((item) => [item.field, item.reason, item.adoptedValue]),
+    [
+      ["waitTimeoutMinMs", "inconsistent_bounds", 10_000],
+      ["waitTimeoutMaxMs", "inconsistent_bounds", 600_000],
+    ],
+  );
+  const text = formatRuntimeConfigDiagnostics(result.diagnostics);
+  assert.match(text, /conflicts with the other wait timeout bound/u);
+  assert.doesNotMatch(text, /400000|200000/u);
+});
+
+test("显式根参数的等待上下限冲突拒绝启动", () => {
+  assert.throws(
+    () => resolveRuntimeConfig({
+      rootArguments: { waitTimeoutMinMs: 400_000, waitTimeoutMaxMs: 200_000 },
+    }),
+    (error: unknown) => error instanceof InvalidRootRuntimeConfigError
+      && error.code === "invalid_root_runtime_config"
+      && error.field === "waitTimeoutMinMs",
+  );
+
+  const cwd = fixtureCwd("workspace", "explicit-max-conflict");
+  const paths = configFilePaths(cwd);
+  assert.throws(
+    () => resolveRuntimeConfig({
+      cwd,
+      projectTrust: true,
+      environment: userEnvironment(),
+      rootArguments: { waitTimeoutMaxMs: 200_000 },
+    }, configReader(new Map([
+      [paths.project, JSON.stringify({ waitTimeoutMinMs: 400_000 })],
+    ]))),
+    (error: unknown) => error instanceof InvalidRootRuntimeConfigError
+      && error.field === "waitTimeoutMaxMs",
+  );
+});
+
+test("旧 waitTimeoutMs 配置键按未知字段忽略", () => {
+  const cwd = fixtureCwd("workspace", "retired-wait-key");
+  const paths = configFilePaths(cwd);
+  const result = resolveRuntimeConfig({
+    cwd,
+    projectTrust: true,
+    environment: userEnvironment(),
+  }, configReader(new Map([
+    [paths.project, JSON.stringify({ waitTimeoutMs: 120_000 })],
+  ])));
+
+  assert.deepEqual(result.config, {
+    maxDepth: 2,
+    maxChildrenPerAgent: 4,
+    maxAgentsPerTree: 16,
+    waitTimeoutMinMs: 10_000,
+    waitTimeoutMaxMs: 600_000,
+  });
+  assert.deepEqual(
+    result.diagnostics.map((item) => [item.field, item.reason, item.adoptedValue]),
+    [["waitTimeoutMs", "unknown_field", "ignored"]],
+  );
 });
 
 test("无效 UTF-8 配置不会被替换字符悄悄接受", () => {

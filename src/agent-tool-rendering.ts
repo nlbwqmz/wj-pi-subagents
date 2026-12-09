@@ -7,14 +7,20 @@ import {
 import { displayWidth, truncateToDisplayWidth } from "./agent-tree-ui.ts";
 import { graphemeWidth } from "./ui-surface.ts";
 import {
-  WAIT_AGENT_DEFAULT_TIMEOUT_MS,
   coerceWaitAgentTimeoutValue,
-  isValidWaitAgentTimeout,
   isWaitAgentArgumentIssue,
   normalizeWaitAgentArgumentIssue,
   waitAgentArgumentIssueMessage,
   type WaitAgentArgumentIssue,
 } from "./wait-agent-arguments.ts";
+import {
+  DEFAULT_WAIT_LIMITS,
+  defaultWaitTimeoutMs,
+  isValidWaitLimits,
+  isValidWaitTimeout,
+  waitPolicyOf,
+  type WaitPolicy,
+} from "./wait-limits.ts";
 import {
   AGENT_FAULT_CODES,
   AGENT_LIFECYCLE_STATES,
@@ -57,8 +63,8 @@ export interface SafeRenderSegment {
 export interface AgentToolRenderLookups {
   /** 只接受当前控制器确认的直接子代理名称；失败时必须返回 undefined。 */
   readonly resolveAgentName?: (agentId: string) => string | undefined;
-  /** 读取当前控制器实际采用的默认等待期限。 */
-  readonly readWaitTimeoutMs?: () => number | undefined;
+  /** 读取当前控制器实际采用的等待策略；缺失或非法时回退内置默认。 */
+  readonly readWaitPolicy?: () => WaitPolicy | undefined;
 }
 
 export interface AgentToolRenderContext {
@@ -1161,34 +1167,43 @@ function readWaitTimeout(
   input: Record<string, unknown> | undefined,
   lookups: AgentToolRenderLookups,
 ): WaitTimeoutPresentation {
+  const policy = readConfiguredWaitPolicy(lookups);
   const hasExplicit = hasOwnProperty(input, "timeout_ms");
   const raw = readProperty(input, "timeout_ms");
   if (hasExplicit && raw === null) {
-    return Object.freeze({ kind: "explicit_default", value: readConfiguredWaitTimeout(lookups) });
+    return Object.freeze({ kind: "explicit_default", value: policy.defaultMs });
   }
   if (raw !== undefined) {
     const explicit = coerceWaitAgentTimeoutValue(raw);
-    if (isValidWaitAgentTimeout(explicit)) {
+    if (isValidWaitTimeout(explicit, policy)) {
       return Object.freeze({ kind: "explicit", value: explicit });
     }
     return Object.freeze({ kind: "invalid", display: displayWaitTimeoutValue(raw) });
   }
   return Object.freeze({
     kind: "default",
-    value: readConfiguredWaitTimeout(lookups),
+    value: policy.defaultMs,
   });
 }
 
-function readConfiguredWaitTimeout(lookups: AgentToolRenderLookups): number {
+function readConfiguredWaitPolicy(lookups: AgentToolRenderLookups): WaitPolicy {
   let configured: unknown;
   try {
-    configured = lookups.readWaitTimeoutMs?.();
+    configured = lookups.readWaitPolicy?.();
   } catch {
     configured = undefined;
   }
-  return isValidWaitAgentTimeout(configured)
-    ? configured
-    : WAIT_AGENT_DEFAULT_TIMEOUT_MS;
+  if (!isValidWaitLimits(configured)) return waitPolicyOf(DEFAULT_WAIT_LIMITS);
+  const limits = Object.freeze({ minMs: configured.minMs, maxMs: configured.maxMs });
+  const defaultMs = (configured as { readonly defaultMs?: unknown }).defaultMs;
+  return Object.freeze({
+    ...limits,
+    defaultMs: Number.isSafeInteger(defaultMs)
+      && (defaultMs as number) >= limits.minMs
+      && (defaultMs as number) <= limits.maxMs
+      ? defaultMs as number
+      : defaultWaitTimeoutMs(limits),
+  });
 }
 
 function formatWaitTimeout(timeout: WaitTimeoutPresentation): string {

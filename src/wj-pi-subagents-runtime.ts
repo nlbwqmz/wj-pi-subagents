@@ -15,9 +15,10 @@ import {
   CHILD_COORDINATION_SYSTEM_PROMPT,
   CHILD_FINAL_REPORT_TOOL_NAME,
   CHILD_REPLY_TOOL_NAME,
-  PARENT_COORDINATION_SYSTEM_PROMPT,
+  buildParentCoordinationSystemPrompt,
   registerAgentTools,
   registerNormalReplyTool,
+  type AgentToolControllerProvider,
   type AgentToolRegistrationApi,
 } from "./agent-tools.ts";
 import { ChildReplyCoordinator } from "./child-reply-coordinator.ts";
@@ -42,6 +43,7 @@ import {
   type SafeToolOrigin,
 } from "./rpc-bridge-event.ts";
 import {
+  DEFAULT_RUNTIME_CONFIG,
   RUNTIME_EPHEMERAL_ENV_KEYS,
   RUNTIME_INTERNAL_ENV_KEYS,
   captureRootRuntimeContext,
@@ -49,6 +51,11 @@ import {
   type RuntimeConfig,
   type RootRuntimeContext,
 } from "./root-runtime-context.ts";
+import {
+  sameWaitPolicy,
+  waitPolicyOf,
+  type WaitPolicy,
+} from "./wait-limits.ts";
 import {
   SUPERVISOR_PROTOCOL_VERSION,
   SupervisorRequestIdRegistry,
@@ -263,7 +270,8 @@ const SYSTEM_TOOL_NAMES = new Set<string>([
   CHILD_FINAL_REPORT_TOOL_NAME,
 ]);
 
-const PARENT_COORDINATION_GUIDANCE = PARENT_COORDINATION_SYSTEM_PROMPT;
+/** 激活期先以默认等待策略注册；会话启动后再按根配置同步。 */
+const INITIAL_WAIT_POLICY = waitPolicyOf(DEFAULT_RUNTIME_CONFIG);
 
 function formatAgentTemplateCatalog(templates: readonly AgentTemplateListItem[]): string {
   return [
@@ -445,7 +453,8 @@ export function readChildRuntimeBootstrap(environment?: EnvironmentInput): Boots
   const maxDepth = parsePositiveInteger(values.maxDepth);
   const maxChildrenPerAgent = parsePositiveInteger(values.maxChildrenPerAgent);
   const maxAgentsPerTree = parsePositiveInteger(values.maxAgentsPerTree);
-  const waitTimeoutMs = parsePositiveInteger(values.waitTimeoutMs);
+  const waitTimeoutMinMs = parsePositiveInteger(values.waitTimeoutMinMs);
+  const waitTimeoutMaxMs = parsePositiveInteger(values.waitTimeoutMaxMs);
   const managementEnabled = values.managementEnabled === "true"
     ? true
     : values.managementEnabled === "false"
@@ -460,7 +469,8 @@ export function readChildRuntimeBootstrap(environment?: EnvironmentInput): Boots
     || maxDepth === undefined
     || maxChildrenPerAgent === undefined
     || maxAgentsPerTree === undefined
-    || waitTimeoutMs === undefined
+    || waitTimeoutMinMs === undefined
+    || waitTimeoutMaxMs === undefined
     || managementEnabled === undefined
     || values.protocolVersion !== SUPERVISOR_PROTOCOL_VERSION
     || ephemeral.supervisorEndpoint === undefined
@@ -478,7 +488,13 @@ export function readChildRuntimeBootstrap(environment?: EnvironmentInput): Boots
       parentAgentId,
       agentId,
       depth,
-      config: Object.freeze({ maxDepth, maxChildrenPerAgent, maxAgentsPerTree, waitTimeoutMs }),
+      config: Object.freeze({
+        maxDepth,
+        maxChildrenPerAgent,
+        maxAgentsPerTree,
+        waitTimeoutMinMs,
+        waitTimeoutMaxMs,
+      }),
       managementEnabled,
       protocolVersion: values.protocolVersion,
       supervisorEndpoint: ephemeral.supervisorEndpoint,
@@ -1166,19 +1182,32 @@ export function createWjPiSubagentsRuntimeActivator(
     registerParentReplyMessageRenderers(api, {
       resolveSenderName: (agentId) => readDirectChildDisplayName(active, agentId, false),
     });
+    // 等待策略在会话启动后可选同步：默认配置与激活期一致时绝不重注册，
+    // 保证工具声明与系统提示零变化，不破坏宿主 provider 缓存。
     const waitBatchCoordinator = new ParentWaitBatchCoordinator();
-    registerAgentTools(api, async (toolContext) => {
+    const toolControllerProvider: AgentToolControllerProvider = async (toolContext) => {
       if (active !== undefined) active.bindings.context = readContext(toolContext);
       return active?.handoffPending === true
         ? undefined as unknown as AgentController
         : active?.controller as AgentController;
-    }, {
-      resolveAgentName: (agentId) => readDirectChildDisplayName(active, agentId, true),
-      readWaitTimeoutMs: () => active?.handoffPending === true
-        ? undefined
-        : active?.rootRuntime.config.waitTimeoutMs,
-      waitBatchCoordinator,
-    });
+    };
+    let registeredWaitPolicy: WaitPolicy = INITIAL_WAIT_POLICY;
+    const registerToolsWithWaitPolicy = (policy: WaitPolicy): void => {
+      registerAgentTools(api, toolControllerProvider, {
+        resolveAgentName: (agentId) => readDirectChildDisplayName(active, agentId, true),
+        readWaitPolicy: () => active === undefined || active.handoffPending === true
+          ? undefined
+          : waitPolicyOf(active.rootRuntime.config),
+        waitBatchCoordinator,
+        waitPolicy: policy,
+      });
+      registeredWaitPolicy = policy;
+    };
+    registerToolsWithWaitPolicy(registeredWaitPolicy);
+    const syncRegisteredWaitPolicy = (next: WaitPolicy): void => {
+      if (sameWaitPolicy(registeredWaitPolicy, next)) return;
+      registerToolsWithWaitPolicy(next);
+    };
 
     if (bootstrapAtActivation.kind === "child") {
       registerNormalReplyTool(api, async (toolContext) => {
@@ -1211,7 +1240,7 @@ export function createWjPiSubagentsRuntimeActivator(
       if (!isRecord(event) || typeof event.systemPrompt !== "string") return;
       const guidance: string[] = [];
       if (current.managementEnabled) {
-        guidance.push(PARENT_COORDINATION_GUIDANCE);
+        guidance.push(buildParentCoordinationSystemPrompt(waitPolicyOf(current.rootRuntime.config)));
         let templates: ControlResult<readonly AgentTemplateListItem[]> | undefined;
         try {
           templates = await current.controller.getAgentTemplates();
@@ -1451,6 +1480,7 @@ export function createWjPiSubagentsRuntimeActivator(
         active.bindings.api = api;
         active.bindings.context = context;
         publishReloadSnapshot(active, context);
+        syncRegisteredWaitPolicy(waitPolicyOf(active.rootRuntime.config));
         applyAgentToolVisibility(api, active.managementEnabled, active.isChild);
         refreshContextUsage(active, context);
         bindRuntimeUi(active, context);
@@ -1491,6 +1521,7 @@ export function createWjPiSubagentsRuntimeActivator(
             resolveMcpAnnotations,
           );
           rotateOwnDisplayEpoch(current);
+          syncRegisteredWaitPolicy(waitPolicyOf(current.rootRuntime.config));
           applyAgentToolVisibility(api, current.managementEnabled, current.isChild);
           refreshContextUsage(current, context);
           bindRuntimeUi(current, context);
@@ -1544,6 +1575,7 @@ export function createWjPiSubagentsRuntimeActivator(
         },
         ...(bootstrap === undefined ? { uiContext: context } : {}),
       });
+      syncRegisteredWaitPolicy(waitPolicyOf(rootRuntime.config));
       const templates = new TemplateSnapshotController({
         root: rootRuntime,
         ...(options.templateFileSystem === undefined ? {} : { fileSystem: options.templateFileSystem }),
@@ -1700,7 +1732,7 @@ export function createWjPiSubagentsRuntimeActivator(
         actor,
         createSupervisor,
         templateSnapshot,
-        waitTimeoutMs: rootRuntime.config.waitTimeoutMs,
+        waitLimits: waitPolicyOf(rootRuntime.config),
         onTerminal: (agentId) => state.replyInbox.acceptTerminal(agentId),
         replyNotificationsHandledByInbox: true,
         authority,

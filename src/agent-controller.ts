@@ -62,14 +62,18 @@ import type {
 } from "./supervisor-channel.ts";
 
 import {
-  WAIT_AGENT_DEFAULT_TIMEOUT_MS,
   isValidWaitAgentTimeout,
   parseWaitAgentInput,
   type WaitAgentInput,
 } from "./wait-agent-arguments.ts";
+import {
+  DEFAULT_WAIT_LIMITS,
+  defaultWaitTimeoutMs,
+  isValidWaitLimits,
+  type WaitLimits,
+} from "./wait-limits.ts";
 
 export {
-  WAIT_AGENT_DEFAULT_TIMEOUT_MS,
   WAIT_AGENT_MAX_TARGETS,
   WAIT_AGENT_MAX_TIMEOUT_MS,
   WAIT_AGENT_MIN_TIMEOUT_MS,
@@ -129,7 +133,7 @@ export interface AgentControllerOptions {
     template: TemplateDefinition,
     actor: TreeActor,
   ) => ControlResult<unknown>;
-  readonly waitTimeoutMs?: number;
+  readonly waitLimits?: WaitLimits;
   readonly onReply?: (
     agentId: string,
     reply: Extract<RpcSupervisorEvent, { kind: "reply" }>['reply'],
@@ -257,6 +261,7 @@ export class AgentController {
   private templateSnapshot: TemplateDiscoverySnapshot | undefined;
   private readonly allowUnvalidatedTemplates: boolean;
   private readonly validateTemplate: AgentControllerOptions["validateTemplate"];
+  private readonly waitLimits: WaitLimits;
   private readonly waitTimeoutMs: number;
   private readonly onReply: AgentControllerOptions["onReply"];
   private readonly onTerminal: AgentControllerOptions["onTerminal"];
@@ -307,7 +312,10 @@ export class AgentController {
     this.templateSnapshot = options.templateSnapshot;
     this.allowUnvalidatedTemplates = options.allowUnvalidatedTemplates === true;
     this.validateTemplate = options.validateTemplate;
-    this.waitTimeoutMs = options.waitTimeoutMs ?? WAIT_AGENT_DEFAULT_TIMEOUT_MS;
+    const waitLimits = options.waitLimits ?? DEFAULT_WAIT_LIMITS;
+    if (!isValidWaitLimits(waitLimits)) throw new TypeError("等待上下限无效");
+    this.waitLimits = Object.freeze({ minMs: waitLimits.minMs, maxMs: waitLimits.maxMs });
+    this.waitTimeoutMs = defaultWaitTimeoutMs(this.waitLimits);
     this.onReply = options.onReply;
     this.onTerminal = options.onTerminal;
     this.flushUpstreamLifecycle = options.flushUpstreamLifecycle;
@@ -315,7 +323,7 @@ export class AgentController {
     this.authority = options.authority;
     this.publishUpstreamActivity = options.publishUpstreamActivity;
     this.publishUpstreamDisplayActivity = options.publishUpstreamDisplayActivity;
-    if (!isValidWaitAgentTimeout(this.waitTimeoutMs)) throw new TypeError("默认等待期限无效");
+    if (!isValidWaitAgentTimeout(this.waitTimeoutMs, this.waitLimits)) throw new TypeError("默认等待期限无效");
     this.unsubscribeTreeChange = this.tree.onChange(() => this.resolveAllReadyWaiters());
   }
 
@@ -476,7 +484,7 @@ export class AgentController {
   }
 
   async waitAgents(input: WaitAgentInput | unknown, signal?: AbortSignal): Promise<WaitAgentResult> {
-    const parsedResult = parseWaitAgentInput(input);
+    const parsedResult = parseWaitAgentInput(input, this.waitLimits);
     if (!parsedResult.ok) return controlFailure("invalid_argument", parsedResult.issue);
     const parsed = parsedResult.value;
     for (const agentId of parsed.agent_ids) {
@@ -556,6 +564,10 @@ export class AgentController {
 
   getWaitTimeoutMs(): number {
     return this.waitTimeoutMs;
+  }
+
+  getWaitLimits(): WaitLimits {
+    return this.waitLimits;
   }
 
   /**

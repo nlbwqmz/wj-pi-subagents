@@ -65,7 +65,6 @@ test("作用域根快照不会清除父端活动阶段，settled 才会清除", 
       maxDepth: 3,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 10_000,
     },
     idFactory: () => AGENT_ID,
   });

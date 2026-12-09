@@ -22,7 +22,9 @@ import {
   registerNormalReplyTool,
   SEND_MESSAGE_HANDOFF_NOTICE,
   WAIT_PARENT_INPUT_WOKEN_NOTICE,
+  type AgentToolRegistrationOptions,
 } from "../src/agent-tools.ts";
+import { waitPolicyOf } from "../src/wait-limits.ts";
 import type {
   RpcSupervisorCommandResult,
   RpcSupervisorEvent,
@@ -48,6 +50,7 @@ const RENDER_DURATION_SUFFIX = " · 4.2s";
 
 interface RegisteredAgentTool {
   readonly name: string;
+  readonly description?: string;
   readonly parameters?: unknown;
   readonly annotations?: unknown;
   readonly namespace?: unknown;
@@ -76,11 +79,12 @@ interface RegisteredAgentTool {
 function registeredTool(
   controller: AgentController,
   name: string,
+  options: AgentToolRegistrationOptions = {},
 ): RegisteredAgentTool {
   const registered: unknown[] = [];
   registerAgentTools({
     registerTool: (tool) => registered.push(tool),
-  }, () => controller);
+  }, () => controller, options);
   const tool = registered.find((candidate) =>
     typeof candidate === "object"
     && candidate !== null
@@ -130,7 +134,6 @@ function makeEmptyController(): AgentController {
       maxDepth: 3,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 10_000,
     },
   });
   return new AgentController({
@@ -313,7 +316,7 @@ test("wait_agent 参数完成后区分默认值、非法值和兼容数值", () 
       theme,
       { argsComplete: true },
     ).render(160).join("\n"),
-    `wait_agent · ${agentId} · timeout_ms default 60000`,
+    `wait_agent · ${agentId} · timeout_ms default 305000`,
   );
   assert.equal(
     tool.renderCall(
@@ -321,7 +324,7 @@ test("wait_agent 参数完成后区分默认值、非法值和兼容数值", () 
       theme,
       { argsComplete: true },
     ).render(160).join("\n"),
-    `wait_agent · ${agentId} · timeout_ms null -> default 60000`,
+    `wait_agent · ${agentId} · timeout_ms null -> default 305000`,
   );
   assert.equal(
     tool.renderCall(
@@ -343,6 +346,58 @@ test("wait_agent 参数完成后区分默认值、非法值和兼容数值", () 
   );
   assert.equal(preparedComponent, rawComponent);
   assert.equal(preparedComponent.render(160).join("\n"), rawText);
+});
+
+test("wait_agent schema、描述与默认展示随等待策略生成", () => {
+  const agentId = "550e8400-e29b-41d4-a716-446655440000";
+  const policy = waitPolicyOf({ waitTimeoutMinMs: 20_000, waitTimeoutMaxMs: 40_000 });
+  const tool = registeredTool(makeEmptyController(), "wait_agent", {
+    waitPolicy: policy,
+    readWaitPolicy: () => policy,
+  });
+  const schema = tool.parameters as {
+    readonly properties?: {
+      readonly timeout_ms?: { readonly minimum?: number; readonly maximum?: number };
+    };
+  };
+  assert.equal(schema.properties?.timeout_ms?.minimum, 20_000);
+  assert.equal(schema.properties?.timeout_ms?.maximum, 40_000);
+  assert.match(tool.description ?? "", /integer between 20000 and 40000/u);
+  assert.match(tool.description ?? "", /defaults to 30000/u);
+  assert.ok(tool.renderCall);
+  assert.equal(
+    tool.renderCall({ agent_ids: [agentId] }, theme, { argsComplete: true }).render(160).join("\n"),
+    `wait_agent · ${agentId} · timeout_ms default 30000`,
+  );
+  assert.equal(
+    tool.renderCall(
+      { agent_ids: [agentId], timeout_ms: 20_000 },
+      theme,
+      { argsComplete: true },
+    ).render(160).join("\n"),
+    `wait_agent · ${agentId} · timeout_ms 20000`,
+  );
+});
+
+test("wait_agent prepareArguments 使用当前读取的等待策略而非注册期边界", () => {
+  const agentId = "550e8400-e29b-41d4-a716-446655440000";
+  const current = waitPolicyOf({ waitTimeoutMinMs: 20_000, waitTimeoutMaxMs: 40_000 });
+  const tool = registeredTool(makeEmptyController(), "wait_agent", {
+    waitPolicy: waitPolicyOf({ waitTimeoutMinMs: 10_000, waitTimeoutMaxMs: 600_000 }),
+    readWaitPolicy: () => current,
+  });
+  assert.ok(tool.prepareArguments);
+  assert.throws(
+    () => tool.prepareArguments?.({ agent_ids: [agentId], timeout_ms: 10_000 }),
+    (error: unknown) => error instanceof Error
+      && error.message.includes('"reason":"out_of_range"')
+      && error.message.includes('"min":20000')
+      && error.message.includes('"max":40000'),
+  );
+  assert.deepEqual(
+    tool.prepareArguments({ agent_ids: [agentId], timeout_ms: 20_000 }),
+    { agent_ids: [agentId], timeout_ms: 20_000 },
+  );
 });
 
 test("wait_agent 接受 timeout 边界值并继续检查子代理 ID", async () => {
@@ -1288,7 +1343,6 @@ function makeHandoffController(fake: HandoffSupervisor): AgentController {
       maxDepth: 3,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 10_000,
     },
     idFactory: () => HANDOFF_AGENT_ID,
   });

@@ -84,7 +84,6 @@ async function startWithReportedCapability(
       maxDepth: 2,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 10_000,
     },
     idFactory: () => AGENT_ID,
   });
@@ -389,7 +388,6 @@ test("监督器保留已分类启动错误并完成资源回滚", async () => {
       maxDepth: 2,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 10_000,
     },
     idFactory: () => AGENT_ID,
   });
@@ -425,7 +423,6 @@ test("启动阶段协议故障归为 protocol_mismatch，而不是通用 spawn_f
       maxDepth: 2,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 10_000,
     },
     idFactory: () => AGENT_ID,
   });
@@ -584,7 +581,6 @@ test("未分类的启动异常保持 spawn_failed", async () => {
       maxDepth: 2,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 10_000,
     },
     idFactory: () => AGENT_ID,
   });
@@ -609,7 +605,6 @@ test("桥接运行时不可用归类为 spawn_failed 而不是启动超时", asy
       maxDepth: 2,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 10_000,
     },
     idFactory: () => AGENT_ID,
   });
@@ -634,7 +629,6 @@ test("启动阶段没有故障而持续无响应时保持 spawn_timeout", async 
       maxDepth: 2,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 10_000,
     },
     idFactory: () => AGENT_ID,
   });
@@ -736,7 +730,6 @@ test("启动失败详情经生命周期、状态和树快照传播且拒绝伪�
       maxDepth: 2,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 10_000,
     },
     idFactory: () => AGENT_ID,
   });
@@ -784,7 +777,6 @@ test("启动失败详情经生命周期、状态和树快照传播且拒绝伪�
       maxDepth: 2,
       maxChildrenPerAgent: 4,
       maxAgentsPerTree: 8,
-      waitTimeoutMs: 10_000,
     },
     idFactory: () => AGENT_ID,
   });

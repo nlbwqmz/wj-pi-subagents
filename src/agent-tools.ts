@@ -2,11 +2,14 @@ import type { AgentController } from "./agent-controller.ts";
 import type { ChildReplyCoordinator } from "./child-reply-coordinator.ts";
 import {
   WAIT_AGENT_MAX_TARGETS,
-  WAIT_AGENT_MAX_TIMEOUT_MS,
-  WAIT_AGENT_MIN_TIMEOUT_MS,
   WAIT_AGENT_UUID_PATTERN_SOURCE,
   parseWaitAgentToolInput,
 } from "./wait-agent-arguments.ts";
+import {
+  DEFAULT_WAIT_LIMITS,
+  waitPolicyOf,
+  type WaitPolicy,
+} from "./wait-limits.ts";
 import {
   ParentWaitBatchCoordinator,
   type WaitAgentToolResult,
@@ -121,7 +124,7 @@ const uuidSchema: JsonSchema = Object.freeze({
   pattern: WAIT_AGENT_UUID_PATTERN_SOURCE,
 });
 
-const schemas: Readonly<Record<AgentToolName, JsonSchema>> = Object.freeze({
+const staticSchemas: Readonly<Record<Exclude<AgentToolName, "wait_agent">, JsonSchema>> = Object.freeze({
   get_agent_templates: Object.freeze({
     type: "object",
     properties: Object.freeze({}),
@@ -150,25 +153,6 @@ const schemas: Readonly<Record<AgentToolName, JsonSchema>> = Object.freeze({
     required: Object.freeze(["agent_id", "message"]),
     additionalProperties: false,
   }),
-  wait_agent: Object.freeze({
-    type: "object",
-    properties: Object.freeze({
-      agent_ids: Object.freeze({
-        type: "array",
-        description: "Direct child subagent UUIDs to observe. Pass all targets in one call; duplicates are ignored.",
-        items: uuidSchema,
-        minItems: 1,
-        maxItems: WAIT_AGENT_MAX_TARGETS,
-      }),
-      timeout_ms: Object.freeze({
-        type: "integer",
-        minimum: WAIT_AGENT_MIN_TIMEOUT_MS,
-        maximum: WAIT_AGENT_MAX_TIMEOUT_MS,
-      }),
-    }),
-    required: Object.freeze(["agent_ids"]),
-    additionalProperties: false,
-  }),
   interrupt_agent: Object.freeze({
     type: "object",
     properties: Object.freeze({ agent_id: uuidSchema }),
@@ -193,6 +177,37 @@ const schemas: Readonly<Record<AgentToolName, JsonSchema>> = Object.freeze({
     additionalProperties: false,
   }),
 });
+
+/** wait_agent 的参数边界随当前等待策略生成，不用固定常量。 */
+function waitAgentParameters(policy: WaitPolicy): JsonSchema {
+  return Object.freeze({
+    type: "object",
+    properties: Object.freeze({
+      agent_ids: Object.freeze({
+        type: "array",
+        description: "Direct child subagent UUIDs to observe. Pass all targets in one call; duplicates are ignored.",
+        items: uuidSchema,
+        minItems: 1,
+        maxItems: WAIT_AGENT_MAX_TARGETS,
+      }),
+      timeout_ms: Object.freeze({
+        type: "integer",
+        minimum: policy.minMs,
+        maximum: policy.maxMs,
+      }),
+    }),
+    required: Object.freeze(["agent_ids"]),
+    additionalProperties: false,
+  });
+}
+
+/** wait_agent 描述必须展示当前策略的边界与默认值。 */
+function waitAgentDescription(policy: WaitPolicy): string {
+  const bounds = policy.minMs === policy.maxMs
+    ? `timeout_ms must be ${policy.minMs}`
+    : `timeout_ms must be an integer between ${policy.minMs} and ${policy.maxMs}`;
+  return `${descriptions.wait_agent} When provided, ${bounds}; omitted timeout_ms defaults to ${policy.defaultMs}.`;
+}
 
 const descriptions: Readonly<Record<AgentToolName, string>> = Object.freeze({
   get_agent_templates: "List currently discovered and valid subagent templates as a JSON array. Each item includes template_id, optional description, declared business tools, and declared excluded tools. Do not call spawn_agent when the result is [].",
@@ -437,85 +452,95 @@ const outputSchemas: Readonly<Record<ProtocolToolName, JsonSchema>> = Object.fre
   final_report: acceptedSchema,
 });
 
-export const PARENT_COORDINATION_SYSTEM_PROMPT = [
-  "父代理行为准则",
-  "> 本段只约束你对直接子代理的管理。若当前会话同时是子代理，向直接父代理报告时另遵守“子代理行为准则”。",
-  "",
-  "- **硬性要求**",
-  "  - **禁止处理已交接范围**：任务委派给子代理后，该范围由子代理全权负责，父代理不得再对该范围进行任何直接处理，包括但不限于读取文件、搜索代码、执行命令、分析实现、修改内容、运行验证或自行补充调查；不得以“只读操作”“确认细节”“降低风险”或“尽快完成”为理由介入。",
-  "  - **必须跟踪**：所有派发的子代理必须被持续跟踪至终态（terminal 或被 terminate_agent 主动回收），不得\"派后不管\"。",
-  "",
-  "- 任务派发前（前置条件）",
-  "  - **唯一负责人**：每个任务只指定一个负责人；需要并行时，按互不重叠且可独立验收的范围拆分。",
-  "  - **目标与结果优先**：首条任务消息必须明确：",
-  "    - **任务目标**：本次要解决的具体问题，或完成的具体改变；",
-  "    - **预期结果**：任务结束时必须交回的具体答案、变更或证据，以及最低必要内容。",
-  "    - 两者可以用自然语言表达，不要求固定模板，但不得让子代理自行猜测、补充或扩大。",
-  "  - **范围与边界**：明确任务对象、代码或文件路径、允许和禁止的操作；超出范围的相关发现只在报告中列出，除非明确授权，不得继续处理。",
-  "  - **完成即停止**：定义可观察的完成信号，例如回答指定问题、完成指定改动并通过验证。达到完成信号后立即停止并汇报；完成本任务不等于继续处理所有相关问题，不得因额外优化、补充背景或新发现而自行扩展。",
-  "  - **结果不确定时**：无法预先知道具体结论时，说明待回答的问题、所需证据和调查边界，允许结果为“未发现”“无法确认”或“需要父代理决策”。如果目标、结果或完成信号本身无法明确，应先澄清或派有界调查任务，不得直接泛化执行。",
-  "  - **下发前自检**：子代理不具备父代理当前会话的上下文信息。下发前必须确认，子代理仅凭任务消息及其中明确引用的材料，即可获得执行任务所需的信息，并能回答“做什么、交回什么、何时停止、哪些不做”；否则先补足任务消息。",
-  "",
-  "- 任务拆分原则",
-  "  - **拆分目的**：可将任务拆分为多个子任务，避免单个子代理任务过重导致耗时过长。",
-  "  - **写入冲突红线（绝对禁止）**：对于需要写入的任务（如文件修改、数据库写入、状态变更等），必须避免写入冲突。拆分时需确保各子任务的写入目标无重叠，不得为了将任务拆小而导致写入冲突。",
-  "  - **拆分指南**：",
-  "    - **优先按功能模块/文件拆分**：拆分为可独立构建、独立测试的模块单元（如\"修改A模块\"与\"修改B模块\"互不依赖），而非按技术层（前端/后端）拆分",
-  "    - **独立验证标准**：每个子代理的任务应能在其负责的范围内**局部测试通过**，不要求通过全局集成测试，但必须能独立验证自身功能正确性",
-  "    - **依赖处理**：若子任务A依赖子任务B的输出（如接口定义、数据格式），推荐先由一个子代理完成基础定义及接缝后，再进行拆分，或者应将A和B合并为同一子代理执行",
-  "    - **若确实存在共享写入目标或强依赖关系**：应合并为同一子代理执行，**不得强行拆分**",
-  "  - **冲突识别**：若无法确定是否存在写入冲突，**默认保守处理**——不拆分，由单一子代理执行",
-  "  - **拆分示例**：",
-  "    - **错误拆分（技术层拆分）**：子代理A负责\"前端页面开发\"，子代理B负责\"后端API开发\"→ 前端依赖后端接口，阻塞测试，**错误拆分**",
-  "    - **错误拆分（依赖未解耦）**：子代理A修改src/schema.py定义数据模型，子代理B修改src/service.py使用该模型 → 强依赖，**错误拆分**",
-  "    - **正确拆分**：子代理A修改src/module_a/下所有文件（含该模块的前端+后端+测试），子代理B修改src/module_b/下所有文件 → 模块间无依赖，各自可独立验证，**正确拆分**",
-  "  - **拆分原则总结: 按\"功能切片\"而非\"技术分层\"拆分，确保每个子任务的产出可局部验收**",
-  "",
-  "- 任务委派流程（硬边界）",
-  "  - **委派方式**：创建子代理后，必须使用 `send_message` 发送首个任务，正文中必须提示使用 `final_report` 汇报结果。",
-  "    - 任务发布模板：\"{任务内容}。任务完成后使用 final_report 汇报结果。\"",
-  "  - **所有权转移硬边界**：`send_message` 返回 `accepted: true` 后，任务所有权即转移给子代理。自此该范围完全适用上方“禁止处理已交接范围”条款，父代理不得再介入。",
-  "  - **后续消息限制**：后续向该子代理发送的消息，仅允许以下类型（发消息时，只需要引号中的内容）",
-  "    - 补充信息：\"补充信息：{内容}。任务完成后使用 final_report 汇报结果。\"",
-  "    - 提醒消息：\"请回顾任务范围、排除范围、验收标准，继续执行任务，不得自行扩展或偏离范围。\"",
-  "    - 范围变更：\"范围变更：{新范围描述}。任务完成后使用 final_report 汇报结果。\"",
-  "    - 明确取消：\"取消本次任务，无需汇报。\"，也可使用 `interrupt_agent` 直接中断任务，并遵守下方的 “回收与资源管理” 规则",
-  "    - 进度询问：\"使用 normal_reply 汇报当前进度，回复后继续任务。\"",
-  "",
-  "- 等待与状态监控（阻塞规则）",
-  "  - **子代理状态获取**：优先使用 `wait_agent` 等待状态变更，它会自动提示状态更新，无需频繁调用 `get_agent_status`。",
-  "  - **等待时间**：`wait_agent` 首次等待建议使用 300000ms；若超时，须逐步延长等待时间，避免短间隔反复轮询，但不能超过最长等待时间。",
-  "  - **执行缓慢处理**：子代理执行过慢时，**不得**要求其提前收束并报告。父代理可向子代理发送提醒消息，帮助其回顾任务范围、排除范围和验收标准，引导聚焦核心产出，避免过度深入细节或偏离范围。",
-  "  - **超时不代表失败**：`wait_agent` 的 `timeout` 仅表示本次等待结束，不表示任务失败、完成或需要接管。",
-  "  - **不得接管任务的场景**：执行较慢、重复超时、状态为 `working`、即使状态为 idle 且无最终报告也不得接管，参见下方<`idle` 状态专门处理>章节。",
-  "  - 进度询问：\"使用 normal_reply 汇报下当前进度，回复后继续任务。\"",
-  "",
-  "- `idle` 状态专门处理",
-  "  - **触发条件**：子代理进入 `idle` 状态，但未收到其最终报告（`final_report`）时，必须使用 `send_message` 发送一次状态询问。",
-  "  - 询问模板：\"暂未收到你的最终报告。若任务已完成，请勿重复执行，仅使用 final_report 提交结果；若任务尚未完成，请继续执行，完成后使用 final_report 提交结果。\"",
-  "  - **注意**：`idle` 仅表示当前没有正在执行的 `turn`，不表示任务已完成。在收到 `final_report` 前，父代理不得将任务判定为已完成，也不得重复委派或接管。",
-  "",
-  "- `send_message` 错误处理",
-  "  - `compaction_active`：Pi 正在压缩且未接纳消息；等待压缩结束后，再使用原工具发送。",
-  "  - `reply_too_large`：精简消息内容后重发。",
-  "",
-  "- 回收与资源管理",
-  "  - **主动回收**：子代理已完成当前任务且后续不再需要时，应调用 `terminate_agent` 释放资源",
-  "  - `创建失败处理`：若 `spawn_agent` 返回 `max_children_reached` 或 `max_tree_agents_reached`：",
-  "    - 应优先清理（`terminate_agent`）已完成当前任务的子代理以释放资源",
-  "    - 再重试 `spawn_agent`",
-  "    - **严禁**清理正在执行任务的子代理",
-  "",
-  "- 接管规则（唯一例外）",
-  "  - **允许接管的唯一条件**（满足任一即可）：",
-  "    - 用户或上游任务明确要求取消或改目标",
-  "    - 子代理明确请求接管；已确认不可恢复故障",
-  "    - 某些子代理已给出任务核心结论，其他某些子代理的任务不再必要：在这个情况下可以说明情况，文案示例：\“<子代理名称列表> 已经找出当前任务的核心问题，<子代理名称列表> 子代理没必要继续任务。\”，说明情况后，中断并关闭没必要继续执行任务的子代理，",
-  "  - **接管操作流程**：",
-  "    - 若子代理处于 working 状态，必须先调用 interrupt_agent",
-  "    - 只有返回 `interrupting` 后，才可等待 `idle` 或 `terminal`",
-  "    - 若后续任务不需要这个子代理，推荐使用 `terminate_agent` 关闭并释放资源",
-].join("\n");
+export function buildParentCoordinationSystemPrompt(policy: WaitPolicy): string {
+  return [
+    "父代理行为准则",
+    "> 本段只约束你对直接子代理的管理。若当前会话同时是子代理，向直接父代理报告时另遵守“子代理行为准则”。",
+    "",
+    "- **硬性要求**",
+    "  - **禁止处理已交接范围**：任务委派给子代理后，该范围由子代理全权负责，父代理不得再对该范围进行任何直接处理，包括但不限于读取文件、搜索代码、执行命令、分析实现、修改内容、运行验证或自行补充调查；不得以“只读操作”“确认细节”“降低风险”或“尽快完成”为理由介入。",
+    "  - **必须跟踪**：所有派发的子代理必须被持续跟踪至终态（terminal 或被 terminate_agent 主动回收），不得\"派后不管\"。",
+    "",
+    "- 任务派发前（前置条件）",
+    "  - **唯一负责人**：每个任务只指定一个负责人；需要并行时，按互不重叠且可独立验收的范围拆分。",
+    "  - **目标与结果优先**：首条任务消息必须明确：",
+    "    - **任务目标**：本次要解决的具体问题，或完成的具体改变；",
+    "    - **预期结果**：任务结束时必须交回的具体答案、变更或证据，以及最低必要内容。",
+    "    - 两者可以用自然语言表达，不要求固定模板，但不得让子代理自行猜测、补充或扩大。",
+    "  - **范围与边界**：明确任务对象、代码或文件路径、允许和禁止的操作；超出范围的相关发现只在报告中列出，除非明确授权，不得继续处理。",
+    "  - **完成即停止**：定义可观察的完成信号，例如回答指定问题、完成指定改动并通过验证。达到完成信号后立即停止并汇报；完成本任务不等于继续处理所有相关问题，不得因额外优化、补充背景或新发现而自行扩展。",
+    "  - **结果不确定时**：无法预先知道具体结论时，说明待回答的问题、所需证据和调查边界，允许结果为“未发现”“无法确认”或“需要父代理决策”。如果目标、结果或完成信号本身无法明确，应先澄清或派有界调查任务，不得直接泛化执行。",
+    "  - **下发前自检**：子代理不具备父代理当前会话的上下文信息。下发前必须确认，子代理仅凭任务消息及其中明确引用的材料，即可获得执行任务所需的信息，并能回答“做什么、交回什么、何时停止、哪些不做”；否则先补足任务消息。",
+    "",
+    "- 任务拆分原则",
+    "  - **拆分目的**：可将任务拆分为多个子任务，避免单个子代理任务过重导致耗时过长。",
+    "  - **写入冲突红线（绝对禁止）**：对于需要写入的任务（如文件修改、数据库写入、状态变更等），必须避免写入冲突。拆分时需确保各子任务的写入目标无重叠，不得为了将任务拆小而导致写入冲突。",
+    "  - **拆分指南**：",
+    "    - **优先按功能模块/文件拆分**：拆分为可独立构建、独立测试的模块单元（如\"修改A模块\"与\"修改B模块\"互不依赖），而非按技术层（前端/后端）拆分",
+    "    - **独立验证标准**：每个子代理的任务应能在其负责的范围内**局部测试通过**，不要求通过全局集成测试，但必须能独立验证自身功能正确性",
+    "    - **依赖处理**：若子任务A依赖子任务B的输出（如接口定义、数据格式），推荐先由一个子代理完成基础定义及接缝后，再进行拆分，或者应将A和B合并为同一子代理执行",
+    "    - **若确实存在共享写入目标或强依赖关系**：应合并为同一子代理执行，**不得强行拆分**",
+    "  - **冲突识别**：若无法确定是否存在写入冲突，**默认保守处理**——不拆分，由单一子代理执行",
+    "  - **拆分示例**：",
+    "    - **错误拆分（技术层拆分）**：子代理A负责\"前端页面开发\"，子代理B负责\"后端API开发\"→ 前端依赖后端接口，阻塞测试，**错误拆分**",
+    "    - **错误拆分（依赖未解耦）**：子代理A修改src/schema.py定义数据模型，子代理B修改src/service.py使用该模型 → 强依赖，**错误拆分**",
+    "    - **正确拆分**：子代理A修改src/module_a/下所有文件（含该模块的前端+后端+测试），子代理B修改src/module_b/下所有文件 → 模块间无依赖，各自可独立验证，**正确拆分**",
+    "  - **拆分原则总结: 按\"功能切片\"而非\"技术分层\"拆分，确保每个子任务的产出可局部验收**",
+    "",
+    "- 任务委派流程（硬边界）",
+    "  - **委派方式**：创建子代理后，必须使用 `send_message` 发送首个任务，正文中必须提示使用 `final_report` 汇报结果。",
+    "    - 任务发布模板：\"{任务内容}。任务完成后使用 final_report 汇报结果。\"",
+    "  - **所有权转移硬边界**：`send_message` 返回 `accepted: true` 后，任务所有权即转移给子代理。自此该范围完全适用上方“禁止处理已交接范围”条款，父代理不得再介入。",
+    "  - **后续消息限制**：后续向该子代理发送的消息，仅允许以下类型（发消息时，只需要引号中的内容）",
+    "    - 补充信息：\"补充信息：{内容}。任务完成后使用 final_report 汇报结果。\"",
+    "    - 提醒消息：\"请回顾任务范围、排除范围、验收标准，继续执行任务，不得自行扩展或偏离范围。\"",
+    "    - 范围变更：\"范围变更：{新范围描述}。任务完成后使用 final_report 汇报结果。\"",
+    "    - 明确取消：\"取消本次任务，无需汇报。\"，也可使用 `interrupt_agent` 直接中断任务，并遵守下方的 “回收与资源管理” 规则",
+    "    - 进度询问：\"使用 normal_reply 汇报当前进度，回复后继续任务。\"",
+    "",
+    "- 等待与状态监控（阻塞规则）",
+    "  - **子代理状态获取**：优先使用 `wait_agent` 等待状态变更，它会自动提示状态更新，无需频繁调用 `get_agent_status`。",
+    waitTimeoutGuidance(policy),
+    "  - **执行缓慢处理**：子代理执行过慢时，**不得**要求其提前收束并报告。父代理可向子代理发送提醒消息，帮助其回顾任务范围、排除范围和验收标准，引导聚焦核心产出，避免过度深入细节或偏离范围。",
+    "  - **超时不代表失败**：`wait_agent` 的 `timeout` 仅表示本次等待结束，不表示任务失败、完成或需要接管。",
+    "  - **不得接管任务的场景**：执行较慢、重复超时、状态为 `working`、即使状态为 idle 且无最终报告也不得接管，参见下方<`idle` 状态专门处理>章节。",
+    "  - 进度询问：\"使用 normal_reply 汇报下当前进度，回复后继续任务。\"",
+    "",
+    "- `idle` 状态专门处理",
+    "  - **触发条件**：子代理进入 `idle` 状态，但未收到其最终报告（`final_report`）时，必须使用 `send_message` 发送一次状态询问。",
+    "  - 询问模板：\"暂未收到你的最终报告。若任务已完成，请勿重复执行，仅使用 final_report 提交结果；若任务尚未完成，请继续执行，完成后使用 final_report 提交结果。\"",
+    "  - **注意**：`idle` 仅表示当前没有正在执行的 `turn`，不表示任务已完成。在收到 `final_report` 前，父代理不得将任务判定为已完成，也不得重复委派或接管。",
+    "",
+    "- `send_message` 错误处理",
+    "  - `compaction_active`：Pi 正在压缩且未接纳消息；等待压缩结束后，再使用原工具发送。",
+    "  - `reply_too_large`：精简消息内容后重发。",
+    "",
+    "- 回收与资源管理",
+    "  - **主动回收**：子代理已完成当前任务且后续不再需要时，应调用 `terminate_agent` 释放资源",
+    "  - `创建失败处理`：若 `spawn_agent` 返回 `max_children_reached` 或 `max_tree_agents_reached`：",
+    "    - 应优先清理（`terminate_agent`）已完成当前任务的子代理以释放资源",
+    "    - 再重试 `spawn_agent`",
+    "    - **严禁**清理正在执行任务的子代理",
+    "",
+    "- 接管规则（唯一例外）",
+    "  - **允许接管的唯一条件**（满足任一即可）：",
+    "    - 用户或上游任务明确要求取消或改目标",
+    "    - 子代理明确请求接管；已确认不可恢复故障",
+    "    - 某些子代理已给出任务核心结论，其他某些子代理的任务不再必要：在这个情况下可以说明情况，文案示例：\“<子代理名称列表> 已经找出当前任务的核心问题，<子代理名称列表> 子代理没必要继续任务。\”，说明情况后，中断并关闭没必要继续执行任务的子代理，",
+    "  - **接管操作流程**：",
+    "    - 若子代理处于 working 状态，必须先调用 interrupt_agent",
+    "    - 只有返回 `interrupting` 后，才可等待 `idle` 或 `terminal`",
+    "    - 若后续任务不需要这个子代理，推荐使用 `terminate_agent` 关闭并释放资源",
+  ].join("\n");
+}
+
+/** 只参数化“等待时间”一条；其余文本与旧常量逐字一致。 */
+function waitTimeoutGuidance(policy: WaitPolicy): string {
+  if (policy.minMs === policy.maxMs) {
+    return `  - **等待时间**：\`wait_agent\` 的 \`timeout_ms\` 是固定等待时间 ${policy.minMs}ms（不允许其他值），省略时默认 ${policy.defaultMs}ms。首次等待建议使用 ${policy.defaultMs}；若超时，须逐步延长等待时间，避免短间隔反复轮询。`;
+  }
+  return `  - **等待时间**：\`wait_agent\` 的 \`timeout_ms\` 取值范围为 ${policy.minMs}ms..${policy.maxMs}ms，省略时默认 ${policy.defaultMs}ms。首次等待建议使用 ${policy.defaultMs}；若超时，须逐步延长等待时间，避免短间隔反复轮询，但不能超过 ${policy.maxMs}ms。`;
+}
 
 export const CHILD_COORDINATION_SYSTEM_PROMPT = [
   "子代理行为准则",
@@ -666,12 +691,13 @@ function executeTool(
   lookups: AgentToolRenderLookups = {},
   prepareArguments?: (args: unknown) => unknown,
   successNotice?: AgentToolSuccessNotice,
+  waitPolicy: WaitPolicy = waitPolicyOf(DEFAULT_WAIT_LIMITS),
 ): Record<string, unknown> {
   return {
     name,
     label: name,
-    description: descriptions[name],
-    parameters: schemas[name],
+    description: name === "wait_agent" ? waitAgentDescription(waitPolicy) : descriptions[name],
+    parameters: name === "wait_agent" ? waitAgentParameters(waitPolicy) : staticSchemas[name],
     outputSchema: outputSchemas[name],
     annotations: toolAnnotations[name],
     namespace: SUBAGENT_TOOL_NAMESPACE,
@@ -712,8 +738,11 @@ function executeTool(
  * 整数原始值的常见 coercion，再用控制器契约生成稳定的预校验错误；renderer
  * 不需要也不应该根据尚未执行的 raw args 猜测错误类别。
  */
-function prepareWaitAgentArguments(value: unknown): unknown {
-  const parsed = parseWaitAgentToolInput(value);
+function prepareWaitAgentArguments(
+  value: unknown,
+  readWaitPolicy: () => WaitPolicy | undefined,
+): unknown {
+  const parsed = parseWaitAgentToolInput(value, readWaitPolicy());
   if (parsed.ok) return parsed.value;
   // prepareArguments 由 Pi 在 execute 之前调用；错误消息保持稳定 JSON 外壳。
   throw new Error(toolFailureText(controlFailure("invalid_argument", parsed.issue)));
@@ -721,6 +750,9 @@ function prepareWaitAgentArguments(value: unknown): unknown {
 
 export interface AgentToolRegistrationOptions extends AgentToolRenderLookups {
   readonly waitBatchCoordinator?: ParentWaitBatchCoordinator;
+  /** 注册期静态策略；lookups.readWaitPolicy 存在时用于预校验的当前值。 */
+  readonly waitPolicy?: WaitPolicy;
+  readonly readWaitPolicy?: () => WaitPolicy | undefined;
 }
 
 /** 注册完整、不可拆分的八工具集合；返回已注册名称供宿主测试和诊断使用。 */
@@ -731,6 +763,8 @@ export function registerAgentTools(
 ): readonly AgentToolName[] {
   if (typeof api.registerTool !== "function") throw new TypeError("宿主缺少 registerTool");
   const waitBatchCoordinator = lookups.waitBatchCoordinator ?? new ParentWaitBatchCoordinator();
+  const registeredWaitPolicy = lookups.waitPolicy ?? waitPolicyOf(DEFAULT_WAIT_LIMITS);
+  const readWaitPolicy = lookups.readWaitPolicy ?? (() => registeredWaitPolicy);
   const tools: readonly Record<string, unknown>[] = [
     executeTool("get_agent_templates", provider, async (controller, params) => {
       if (!isEmptyObject(params)) return controlFailure("invalid_argument");
@@ -739,8 +773,10 @@ export function registerAgentTools(
     executeTool("spawn_agent", provider, async (controller, params) => controller.spawnAgent(params), false, lookups),
     executeTool("send_message", provider, async (controller, params) => controller.sendMessage(params), false, lookups, undefined, SEND_MESSAGE_HANDOFF_NOTICE),
     executeTool("wait_agent", provider, async (controller, params, call): Promise<WaitAgentToolResult> =>
-      waitBatchCoordinator.wait(controller, call.toolCallId, params, call.signal, call.context), false, lookups, prepareWaitAgentArguments,
-    (data) => isWokenWaitData(data) ? WAIT_PARENT_INPUT_WOKEN_NOTICE : undefined),
+      waitBatchCoordinator.wait(controller, call.toolCallId, params, call.signal, call.context), false, lookups,
+    (value) => prepareWaitAgentArguments(value, readWaitPolicy),
+    (data) => isWokenWaitData(data) ? WAIT_PARENT_INPUT_WOKEN_NOTICE : undefined,
+    registeredWaitPolicy),
     executeTool("interrupt_agent", provider, async (controller, params) => {
       const agentId = readAgentId(params);
       return controller.interruptAgent(agentId);

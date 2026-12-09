@@ -12,6 +12,7 @@ import {
   parseWaitAgentToolInput,
   type WaitAgentInput,
 } from "./wait-agent-arguments.ts";
+import type { WaitLimits } from "./wait-limits.ts";
 import { controlFailure, type ControlResult } from "./tree-controller.ts";
 
 export interface WaitAgentBatchReleasedData {
@@ -79,26 +80,27 @@ export class ParentWaitBatchCoordinator {
     signal: AbortSignal | undefined,
     context: unknown,
   ): Promise<WaitAgentToolResult> {
-    const current = parseWaitAgentInput(params);
+    const limits = controller.getWaitLimits();
+    const current = parseWaitAgentInput(params, limits);
     if (!current.ok) return controlFailure("invalid_argument", current.issue);
     const currentInput = current.value;
     const source = findWaitBatchSource(context, toolCallId);
     if (source === undefined || source.calls.length < 2) {
       return controller.waitAgents(currentInput, signal);
     }
-    if (!canBatchWithinTargetLimit(source)) {
+    if (!canBatchWithinTargetLimit(source, limits)) {
       return controller.waitAgents(currentInput, signal);
     }
 
     const persistedCall = source.calls.find((call) => call.id === toolCallId);
-    const persisted = parseWaitAgentToolInput(persistedCall?.arguments);
+    const persisted = parseWaitAgentToolInput(persistedCall?.arguments, limits);
     if (!persisted.ok || !sameWaitInput(persisted.value, currentInput)) {
       return controller.waitAgents(currentInput, signal);
     }
 
     let batch = this.batches.get(source.batchId);
     if (batch === undefined) {
-      batch = this.createBatch(controller, source);
+      batch = this.createBatch(controller, source, limits);
       this.batches.set(source.batchId, batch);
     }
     const prepared = batch.calls.get(toolCallId);
@@ -161,11 +163,12 @@ export class ParentWaitBatchCoordinator {
   private createBatch(
     controller: AgentController,
     source: WaitBatchSource,
+    limits: WaitLimits,
   ): WaitBatch {
     const calls = new Map<string, PreparedWaitCall>();
     const validInputs: WaitAgentInput[] = [];
     for (const call of source.calls) {
-      const parsed = parseWaitAgentToolInput(call.arguments);
+      const parsed = parseWaitAgentToolInput(call.arguments, limits);
       if (!parsed.ok) continue;
       const input = parsed.value;
       let failure: WaitAgentToolResult | undefined;
@@ -275,10 +278,10 @@ function findWaitBatchSource(context: unknown, currentToolCallId: string): WaitB
   return undefined;
 }
 
-function canBatchWithinTargetLimit(source: WaitBatchSource): boolean {
+function canBatchWithinTargetLimit(source: WaitBatchSource, limits: WaitLimits): boolean {
   const agentIds = new Set<string>();
   for (const call of source.calls) {
-    const parsed = parseWaitAgentToolInput(call.arguments);
+    const parsed = parseWaitAgentToolInput(call.arguments, limits);
     if (!parsed.ok) continue;
     for (const agentId of parsed.value.agent_ids) {
       agentIds.add(agentId);
